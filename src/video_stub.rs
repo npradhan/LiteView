@@ -41,7 +41,7 @@ impl Player {
     pub fn error(&self) -> Option<String> {
         match *self {}
     }
-    pub fn toggle_mute(&mut self) {
+    pub fn set_muted(&mut self, _muted: bool) {
         match *self {}
     }
     pub fn toggle_pause(&mut self) {

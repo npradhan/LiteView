@@ -572,9 +572,12 @@ impl Player {
             .clone()
     }
 
-    pub fn toggle_mute(&mut self) {
-        let mut a = self.shared.audio.lock().unwrap_or_else(|e| e.into_inner());
-        a.muted = !a.muted;
+    pub fn set_muted(&mut self, muted: bool) {
+        self.shared
+            .audio
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .muted = muted;
     }
 
     pub fn toggle_pause(&mut self) {
