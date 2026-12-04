@@ -1,6 +1,7 @@
 //! Background decoding thread pool. Full-size image requests always take
 //! priority over thumbnails; thumbnails are served most-recently-requested first,
-//! so whatever is currently scrolled into view loads first.
+//! so whatever is currently scrolled into view loads first. Checking which pages
+//! are animated (for the animated-only filter) comes last.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender};
@@ -24,12 +25,15 @@ pub enum Output {
         /// The page is an animated GIF, PNG or WebP (shown with an "A" badge).
         animated: bool,
     },
+    /// Whether a page is an animated image (answer to `request_classify`).
+    Animated { index: usize, animated: bool },
 }
 
 #[derive(Default)]
 struct Queue {
     full: VecDeque<usize>,
     thumbs: Vec<usize>,
+    classify: Vec<usize>,
     shutdown: bool,
 }
 
@@ -76,6 +80,16 @@ impl Workers {
             .push(index);
         cv.notify_one();
     }
+
+    /// Find out which of these pages are animated images. The last one is checked first.
+    pub fn request_classify(&self, indices: &[usize]) {
+        let (lock, cv) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .classify
+            .extend_from_slice(indices);
+        cv.notify_all();
+    }
 }
 
 impl Drop for Workers {
@@ -89,6 +103,7 @@ impl Drop for Workers {
 enum Job {
     Full(usize),
     Thumb(usize),
+    Classify(usize),
 }
 
 fn worker_loop(
@@ -110,6 +125,9 @@ fn worker_loop(
                 }
                 if let Some(i) = q.thumbs.pop() {
                     break Job::Thumb(i);
+                }
+                if let Some(i) = q.classify.pop() {
+                    break Job::Classify(i);
                 }
                 q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
             }
@@ -138,6 +156,20 @@ fn worker_loop(
                     result,
                     animated,
                 }
+            }
+            Job::Classify(index) => {
+                let page = &pages[index];
+                let animated = guarded(|| {
+                    // PNG and WebP say so in their header; GIF frames must be counted.
+                    let header = page
+                        .read_prefix(64 * 1024)
+                        .and_then(|p| decode::animated_from_header(&p));
+                    Ok(header.unwrap_or_else(|| {
+                        page.read_bytes().is_ok_and(|b| decode::is_animated(&b))
+                    }))
+                })
+                .unwrap_or(false);
+                Output::Animated { index, animated }
             }
         };
         if tx.send(out).is_err() {

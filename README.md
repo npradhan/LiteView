@@ -42,11 +42,17 @@ Videos are played from loose files only, not from inside archives.
 | L (or O), or right-click → Load Folder… | Open another folder |
 | Z | Fit-to-width mode for images taller than they are wide (toggle) |
 | ↑ / ↓ (hold), mouse wheel | Scroll up and down a tall image in fit-to-width mode |
+| A, or right-click → Animated Only | Show only animated items (videos, animated GIF / PNG / WebP) in the thumbnail column (toggle) |
 | Esc | Quit (or close the right-click menu) |
 
 Fit-to-width mode (Z) stays on as you move between images; it only changes images that are taller
 than they are wide, and each one starts at the top. In this mode the mouse wheel scrolls the
 image instead of changing pages.
+
+With the animated-only filter (A) on, the thumbnail column lists only videos and animated images,
+and ←/→, Home/End, Page Up/Down and the mouse wheel step through just those. The first time it is
+turned on for a folder, GIF, PNG and WebP files are checked in the background and the list fills in
+as they are found. Turning it on or off keeps the column scrolled to the same place.
 
 While a video is showing:
 

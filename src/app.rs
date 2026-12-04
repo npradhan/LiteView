@@ -82,6 +82,39 @@ pub struct LiteView {
     fit_width: bool,
     /// How far down the current image is scrolled in fit-width mode, in points.
     scroll_y: f32,
+    /// Per page: whether it is animated (a video, or an animated GIF/PNG/WebP).
+    /// `None` until a GIF, PNG or WebP has been checked.
+    animated: Vec<Option<bool>>,
+    /// A mode: the thumbnail column lists only animated pages.
+    animated_only: bool,
+    /// Whether the unchecked pages have been sent off to be checked.
+    classify_requested: bool,
+    /// The page at the top of the thumbnail column, and how far it is scrolled past.
+    /// Kept so the column stays put when the list changes under it.
+    sidebar_anchor: Option<(usize, f32)>,
+    /// The list the column showed last frame (filtered?, row count).
+    sidebar_shown: (bool, usize),
+}
+
+/// What is known up front about whether each page is animated.
+fn initial_animated(pages: &[Page]) -> Vec<Option<bool>> {
+    pages
+        .iter()
+        .map(|p| {
+            if p.video_path().is_some() {
+                return Some(true);
+            }
+            let ext = std::path::Path::new(p.file_name())
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match ext.as_str() {
+                "gif" | "png" | "apng" | "webp" => None,
+                _ => Some(false),
+            }
+        })
+        .collect()
 }
 
 impl LiteView {
@@ -92,6 +125,7 @@ impl LiteView {
         let mut app = LiteView {
             workers: Workers::new(pages.clone(), cc.egui_ctx.clone()),
             thumbs: (0..pages.len()).map(|_| Thumb::NotRequested).collect(),
+            animated: initial_animated(&pages),
             pages,
             folder,
             current: 0,
@@ -109,6 +143,10 @@ impl LiteView {
             video: None,
             fit_width: false,
             scroll_y: 0.0,
+            animated_only: false,
+            classify_requested: false,
+            sidebar_anchor: None,
+            sidebar_shown: (false, 0),
         };
         app.go_to(&cc.egui_ctx, 0);
         app
@@ -119,6 +157,9 @@ impl LiteView {
         // Dropping the old pool shuts its threads down.
         self.workers = Workers::new(pages.clone(), ctx.clone());
         self.thumbs = (0..pages.len()).map(|_| Thumb::NotRequested).collect();
+        self.animated = initial_animated(&pages);
+        self.classify_requested = false;
+        self.sidebar_anchor = None;
         self.pages = pages;
         if self.folder.is_none() {
             // Leaving the start screen: switch from the small window to full screen.
@@ -132,6 +173,68 @@ impl LiteView {
         self.anim.index = usize::MAX;
         self.current = 0;
         self.go_to(ctx, 0);
+        if self.animated_only {
+            self.request_classify();
+            // Start on the first animated page.
+            if let Some(&first) = self.sidebar_rows().first() {
+                self.go_to(ctx, first);
+            }
+        }
+    }
+
+    /// The pages listed in the thumbnail column, in order.
+    fn sidebar_rows(&self) -> Vec<usize> {
+        if self.animated_only {
+            (0..self.pages.len())
+                .filter(|&i| self.animated[i] == Some(true))
+                .collect()
+        } else {
+            (0..self.pages.len()).collect()
+        }
+    }
+
+    /// A: show only animated pages in the thumbnail column, or everything again.
+    /// The column keeps its place (see `sidebar_anchor`).
+    fn toggle_animated_only(&mut self) {
+        self.animated_only = !self.animated_only;
+        if self.animated_only {
+            self.request_classify();
+        }
+    }
+
+    /// Check every page whose animated-ness isn't known yet, nearest the current page first.
+    fn request_classify(&mut self) {
+        if self.classify_requested {
+            return;
+        }
+        self.classify_requested = true;
+        let cur = self.current;
+        let mut todo: Vec<usize> = (0..self.pages.len())
+            .filter(|&i| self.animated[i].is_none())
+            .collect();
+        // The worker takes from the end, so put the nearest last.
+        todo.sort_by_key(|&i| std::cmp::Reverse(i.abs_diff(cur)));
+        self.workers.request_classify(&todo);
+    }
+
+    /// The page `steps` rows after (or before, if negative) the current one in the
+    /// thumbnail column's list. `None` when there is nowhere to go.
+    fn step(&self, steps: isize) -> Option<usize> {
+        let rows = self.sidebar_rows();
+        let cur = self.current;
+        if steps > 0 {
+            let after = rows.partition_point(|&p| p <= cur);
+            if after == rows.len() {
+                return None;
+            }
+            Some(rows[(after + steps as usize - 1).min(rows.len() - 1)])
+        } else {
+            let before = rows.partition_point(|&p| p < cur);
+            if before == 0 {
+                return None;
+            }
+            Some(rows[before.saturating_sub(steps.unsigned_abs())])
+        }
     }
 
     /// Ask the user for a new folder and switch to it (no-op if they cancel).
@@ -224,6 +327,9 @@ impl LiteView {
                     result,
                     animated,
                 } => {
+                    if self.pages.get(index).is_some_and(|p| p.video_path().is_none()) {
+                        self.animated[index] = Some(animated);
+                    }
                     if let Some(t) = self.thumbs.get_mut(index) {
                         *t = match result {
                             Ok(img) => Thumb::Ready(
@@ -232,6 +338,11 @@ impl LiteView {
                             ),
                             Err(_) => Thumb::Failed,
                         };
+                    }
+                }
+                Output::Animated { index, animated } => {
+                    if let Some(a) = self.animated.get_mut(index) {
+                        *a = Some(animated);
                     }
                 }
             }
@@ -301,27 +412,30 @@ impl LiteView {
             self.fit_width = !self.fit_width;
             self.scroll_y = 0.0;
         }
+        if ctx.input(|i| i.key_pressed(Key::A)) {
+            self.toggle_animated_only();
+        }
         if n == 0 {
             return;
         }
-        let cur = self.current;
+        // Moves follow the thumbnail column, so with the filter on they skip still images.
         let target = if next {
-            Some((cur + 1).min(n - 1))
+            self.step(1)
         } else if prev {
-            Some(cur.saturating_sub(1))
+            self.step(-1)
         } else if first {
-            Some(0)
+            self.sidebar_rows().first().copied()
         } else if last {
-            Some(n - 1)
+            self.sidebar_rows().last().copied()
         } else if pg_down {
-            Some((cur + 10).min(n - 1))
+            self.step(10)
         } else if pg_up {
-            Some(cur.saturating_sub(10))
+            self.step(-10)
         } else {
             None
         };
         if let Some(t) = target {
-            if t != cur {
+            if t != self.current {
                 self.go_to(ctx, t);
             }
         }
@@ -335,15 +449,32 @@ impl LiteView {
             .frame(egui::Frame::new().fill(Color32::from_gray(24)))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                let rows = self.sidebar_rows();
+                if self.animated_only {
+                    let checking = self.animated.iter().any(|a| a.is_none());
+                    self.filter_header(ui, rows.is_empty(), checking);
+                }
                 let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                let shown = (self.animated_only, rows.len());
                 if self.scroll_to_current {
                     let view_h = ui.available_height();
-                    let y = self.current as f32 * ROW_HEIGHT - (view_h - ROW_HEIGHT) / 2.0;
+                    let row = rows.partition_point(|&p| p < self.current);
+                    let y = row as f32 * ROW_HEIGHT - (view_h - ROW_HEIGHT) / 2.0;
                     area = area.vertical_scroll_offset(y.max(0.0));
                     self.scroll_to_current = false;
+                } else if shown != self.sidebar_shown {
+                    // The list changed (filter toggled, or more pages found to be animated):
+                    // keep the page that was at the top where it was. If it is no longer
+                    // listed, the next listed page after it takes its place.
+                    if let Some((page, past)) = self.sidebar_anchor {
+                        let row = rows.partition_point(|&p| p < page);
+                        let past = if rows.get(row) == Some(&page) { past } else { 0.0 };
+                        area = area.vertical_scroll_offset(row as f32 * ROW_HEIGHT + past);
+                    }
                 }
-                area.show_rows(ui, ROW_HEIGHT, self.pages.len(), |ui, range| {
-                    for i in range {
+                self.sidebar_shown = shown;
+                let out = area.show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
+                    for i in range.map(|r| rows[r]) {
                         let width = ui.available_width();
                         let (rect, resp) =
                             ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
@@ -413,11 +544,41 @@ impl LiteView {
                         resp.on_hover_text(name);
                     }
                 });
+                let offset = out.state.offset.y.max(0.0);
+                let top = ((offset / ROW_HEIGHT) as usize).min(rows.len().saturating_sub(1));
+                self.sidebar_anchor = rows
+                    .get(top)
+                    .map(|&page| (page, offset - top as f32 * ROW_HEIGHT));
             });
         if let Some(i) = clicked {
             self.go_to(ctx, i);
             // The clicked thumbnail is already visible: don't jump the list around.
             self.scroll_to_current = false;
+        }
+    }
+
+    /// The strip above the thumbnails while only animated pages are listed.
+    fn filter_header(&self, ui: &mut egui::Ui, empty: bool, checking: bool) {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, Color32::from_rgb(30, 50, 80));
+        let text = if checking { "Animated only · checking…" } else { "Animated only (A)" };
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(13.0),
+            Color32::from_gray(230),
+        );
+        if empty && !checking {
+            let below = Rect::from_min_size(rect.left_bottom(), vec2(rect.width(), 80.0));
+            painter.text(
+                below.center(),
+                Align2::CENTER_CENTER,
+                "No animated items.\nPress A to show all.",
+                FontId::proportional(14.0),
+                Color32::from_gray(160),
+            );
         }
     }
 
@@ -451,6 +612,17 @@ impl LiteView {
                         .clicked()
                     {
                         self.pick_folder_requested = true;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new("Animated Only")
+                                .selected(self.animated_only)
+                                .shortcut_text("A"),
+                        )
+                        .clicked()
+                    {
+                        self.toggle_animated_only();
                         ui.close_menu();
                     }
                 });
@@ -524,13 +696,7 @@ impl LiteView {
                     let dy = ctx.input(|i| i.raw_scroll_delta.y);
                     if dy != 0.0 && self.last_wheel_nav.elapsed() > Duration::from_millis(120) {
                         self.last_wheel_nav = Instant::now();
-                        let n = self.pages.len();
-                        let t = if dy < 0.0 {
-                            (self.current + 1).min(n - 1)
-                        } else {
-                            self.current.saturating_sub(1)
-                        };
-                        if t != self.current {
+                        if let Some(t) = self.step(if dy < 0.0 { 1 } else { -1 }) {
                             self.go_to(ctx, t);
                         }
                     }

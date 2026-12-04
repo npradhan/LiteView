@@ -75,6 +75,37 @@ pub fn is_animated(bytes: &[u8]) -> bool {
     }
 }
 
+/// A quick answer to [`is_animated`] from the start of a file, without decoding.
+/// `Some` for PNG and WebP when the header settles it; `None` when more of the file
+/// is needed (GIF frames have to be counted, or the prefix was too short).
+pub fn animated_from_header(prefix: &[u8]) -> Option<bool> {
+    if prefix.starts_with(b"\x89PNG\r\n\x1a\n") {
+        // An APNG has an acTL chunk (with its frame count) before the first IDAT.
+        let mut pos = 8;
+        while pos + 8 <= prefix.len() {
+            let len = u32::from_be_bytes(prefix[pos..pos + 4].try_into().ok()?) as usize;
+            match &prefix[pos + 4..pos + 8] {
+                b"acTL" => {
+                    let frames = prefix.get(pos + 8..pos + 12)?;
+                    return Some(u32::from_be_bytes(frames.try_into().ok()?) > 1);
+                }
+                b"IDAT" | b"IEND" => return Some(false),
+                _ => {}
+            }
+            pos = pos.checked_add(12)?.checked_add(len)?;
+        }
+        return None;
+    }
+    if prefix.len() >= 12 && &prefix[..4] == b"RIFF" && &prefix[8..12] == b"WEBP" {
+        // Animated WebP files start with an extended (VP8X) header with the animation flag.
+        return match prefix.get(12..16)? {
+            b"VP8X" => Some(prefix.get(20)? & 0x02 != 0),
+            _ => Some(false),
+        };
+    }
+    None
+}
+
 /// Decode only the first frame and shrink it to fit within `max_side`.
 pub fn decode_thumbnail(
     bytes: &[u8],
@@ -248,6 +279,9 @@ mod tests {
         ] {
             let bytes = encode(&img, fmt);
             assert!(!is_animated(&bytes), "{name} is a still image");
+            if matches!(fmt, ImageFormat::Png | ImageFormat::WebP) {
+                assert_eq!(animated_from_header(&bytes), Some(false), "{name}");
+            }
             let d = decode_full(&bytes, name).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(d.original_size, [40, 30], "{name}");
             assert_eq!(d.frames.len(), 1);
@@ -264,6 +298,7 @@ mod tests {
             (&include_bytes!("../testdata/anim.webp")[..], "anim.webp"),
         ] {
             assert!(is_animated(bytes), "{name}");
+            assert_eq!(animated_from_header(bytes), Some(true), "{name}");
             let d = decode_full(bytes, name).unwrap();
             assert_eq!(d.frames.len(), 2, "{name}");
         }

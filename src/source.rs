@@ -255,6 +255,18 @@ impl Page {
         }
     }
 
+    /// Up to the first `n` bytes of a file on disk (`None` for archive entries,
+    /// which can only be read whole).
+    pub fn read_prefix(&self, n: usize) -> Option<Vec<u8>> {
+        use std::io::Read;
+        let PageSource::File(p) = &self.source else {
+            return None;
+        };
+        let mut buf = Vec::with_capacity(n);
+        std::fs::File::open(p).ok()?.take(n as u64).read_to_end(&mut buf).ok()?;
+        Some(buf)
+    }
+
     pub fn read_bytes(&self) -> Result<Vec<u8>, String> {
         match &self.source {
             PageSource::File(p) => std::fs::read(p).map_err(|e| e.to_string()),
