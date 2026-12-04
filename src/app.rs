@@ -27,6 +27,8 @@ const CONTROLS_HEIGHT: f32 = 52.0;
 const CONTROLS_TIMEOUT: f32 = 2.0;
 /// Shift + ←/→ jumps this many seconds in a video.
 const SEEK_STEP: f64 = 10.0;
+/// Seconds a notice such as "Muted" stays on screen.
+const NOTICE_TIME: f32 = 1.5;
 
 const TEXTURE_OPTIONS: TextureOptions = TextureOptions {
     magnification: egui::TextureFilter::Linear,
@@ -94,6 +96,10 @@ pub struct LiteView {
     sidebar_anchor: Option<(usize, f32)>,
     /// The list the column showed last frame (filtered?, row count).
     sidebar_shown: (bool, usize),
+    /// M: sound is off. Applies to every video until toggled again.
+    muted: bool,
+    /// A short message shown at the top of the screen, and when it appeared.
+    notice: Option<(&'static str, Instant)>,
 }
 
 /// What is known up front about whether each page is animated.
@@ -147,6 +153,8 @@ impl LiteView {
             classify_requested: false,
             sidebar_anchor: None,
             sidebar_shown: (false, 0),
+            muted: false,
+            notice: None,
         };
         app.go_to(&cc.egui_ctx, 0);
         app
@@ -180,6 +188,18 @@ impl LiteView {
                 self.go_to(ctx, first);
             }
         }
+    }
+
+    /// M: mute or unmute, if what is showing has sound; otherwise do nothing.
+    fn toggle_mute(&mut self) {
+        let muted = !self.muted;
+        let Some(player) = self.player_mut() else { return };
+        if !player.has_audio() {
+            return;
+        }
+        player.set_muted(muted);
+        self.muted = muted;
+        self.notice = Some((if muted { "Muted" } else { "Sound on" }, Instant::now()));
     }
 
     /// The pages listed in the thumbnail column, in order.
@@ -384,12 +404,12 @@ impl LiteView {
                 i.modifiers.shift,
             )
         });
+        if mute {
+            self.toggle_mute();
+        }
         if let Some(player) = self.player_mut() {
             if space {
                 player.toggle_pause();
-            }
-            if mute {
-                player.toggle_mute();
             }
             if shift && (next || prev) {
                 player.seek_relative(if next { SEEK_STEP } else { -SEEK_STEP });
@@ -598,10 +618,11 @@ impl LiteView {
                             player.toggle_pause();
                             ui.close_menu();
                         }
-                        if player.has_audio() {
-                            let label = if player.is_muted() { "Unmute" } else { "Mute" };
-                            if ui.button(label).clicked() {
-                                player.toggle_mute();
+                        let has_audio = player.has_audio();
+                        if has_audio {
+                            let label = if self.muted { "Unmute" } else { "Mute" };
+                            if ui.add(egui::Button::new(label).shortcut_text("M")).clicked() {
+                                self.toggle_mute();
                                 ui.close_menu();
                             }
                         }
@@ -711,7 +732,11 @@ impl LiteView {
                 let mut bottom_inset = 0.0;
                 if let Some(path) = self.pages[index].video_path() {
                     if self.video.as_ref().is_none_or(|(i, _)| *i != index) {
-                        self.video = Some((index, Player::open(path)));
+                        let mut player = Player::open(path);
+                        if let Ok(p) = &mut player {
+                            p.set_muted(self.muted);
+                        }
+                        self.video = Some((index, player));
                     }
                     let placeholder = match &self.thumbs[index] {
                         Thumb::Ready(tex, _) => Some(tex.clone()),
@@ -821,6 +846,33 @@ impl LiteView {
                 );
                 painter.rect_filled(bg, 4.0, Color32::from_black_alpha(160));
                 painter.galley(bg.min + vec2(8.0, 4.0), galley, Color32::from_gray(210));
+
+                // Brief notice (e.g. "Muted") at the top, fading out.
+                if let Some((text, shown)) = self.notice {
+                    let age = shown.elapsed().as_secs_f32();
+                    if age < NOTICE_TIME {
+                        let alpha = (NOTICE_TIME - age).min(0.4) / 0.4;
+                        let galley = painter.layout_no_wrap(
+                            text.to_owned(),
+                            FontId::proportional(20.0),
+                            Color32::WHITE,
+                        );
+                        let size = galley.size() + vec2(28.0, 14.0);
+                        let bg = Rect::from_center_size(
+                            pos2(area.center().x, area.top() + 24.0 + size.y / 2.0),
+                            size,
+                        );
+                        painter.rect_filled(bg, 6.0, Color32::from_black_alpha((180.0 * alpha) as u8));
+                        painter.galley(
+                            bg.min + vec2(14.0, 7.0),
+                            galley,
+                            Color32::from_white_alpha((255.0 * alpha) as u8),
+                        );
+                        ctx.request_repaint();
+                    } else {
+                        self.notice = None;
+                    }
+                }
             });
     }
 }

@@ -59,7 +59,7 @@ While a video is showing:
 | Key | Action |
 | --- | --- |
 | Space, or click the video | Play / pause |
-| M | Mute / unmute |
+| M | Mute / unmute (only when the video has sound; stays muted for the next videos until pressed again) |
 | Shift + → / ← | Jump forward / back 10 seconds |
 | Click or drag the seek bar | Jump to that point |
 | Right-click | Play / Pause and Mute are also in the menu |
